@@ -1,0 +1,74 @@
+name: TOPIX-17 paper Tiingo capture
+'on':
+  schedule:
+    - cron: '20 21 * * *'
+    - cron: '40 22 * * *'
+    - cron: '20 23 * * *'
+  workflow_dispatch:
+    inputs:
+      us_date:
+        description: Optional exact NYSE session (YYYY-MM-DD)
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: topix17-paper-tiingo-capture
+  cancel-in-progress: false
+jobs:
+  capture:
+    if: >-
+      github.repository == 'seikoubon/japan-swing-ai-research' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.SECTOR_ETF_CAPTURE_ENABLED == 'true')
+    environment: sector-etf-tiingo
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'exchange-calendars==4.13.2' 'boto3==1.44.13'
+      - name: Capture and store completed sessions in private R2
+        env:
+          TIINGO_API_TOKEN: ${{ secrets.TIINGO_API_TOKEN }}
+          SWING_S3_BUCKET: ${{ secrets.SWING_S3_BUCKET }}
+          SWING_S3_ENDPOINT: ${{ secrets.SWING_S3_ENDPOINT }}
+          SWING_S3_PREFIX: japan-swing/v1
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          US_DATE: ${{ inputs.us_date }}
+        shell: bash
+        run: |
+          for name in TIINGO_API_TOKEN SWING_S3_BUCKET SWING_S3_ENDPOINT AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+            if [ -z "${!name}" ]; then
+              printf 'Missing configuration: %s\n' "$name"
+              exit 1
+            fi
+          done
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          args=(--r2 --state "$work/state")
+          if [ -n "$US_DATE" ]; then args+=(--us-date "$US_DATE"); fi
+          status=0
+          python -B sector_etf_paper/capture.py "${args[@]}" >"$work/events" 2>"$work/errors" || status=$?
+          python - "$work/events" <<'PY'
+          from datetime import date
+          import json
+          from pathlib import Path
+          import sys
+
+          allowed = {'us_exchange_closed', 'session_not_finished', 'already_saved', 'saved',
+                     'authentication_error', 'delivery_pending'}
+          for line in Path(sys.argv[1]).read_text().splitlines():
+              event = json.loads(line)
+              if event['status'] in allowed:
+                  print(date.fromisoformat(event['us_date']), event['status'])
+          PY
+          if [ "$status" -ne 0 ]; then
+            printf 'Capture failed (exit %s). Check environment credentials and R2 access.\n' "$status"
+            exit "$status"
+          fi
