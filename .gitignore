@@ -7,5 +7,6 @@
 !inference.py
 !api.py
 !research.py
+!research_workspace.py
 !report.py
 !test_research.py

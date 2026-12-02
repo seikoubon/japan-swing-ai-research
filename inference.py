@@ -7,9 +7,6 @@ import numpy as np
 from market import HORIZONS
 
 OPERATORS = {"gt": ">", "ge": ">=", "lt": "<", "le": "<="}
-COST = 0.003  # Gross equal-weight benchmark versus 15 bp per side on the idea.
-TRAIN_END = "2021-12-31"
-VALID_END = "2023-12-31"
 
 
 def validate(items, features):
@@ -71,10 +68,12 @@ def selection(con, spec, first, last):
 
 def hac(daily, first, end, h):
     """Mean of active dates; inactive dates contribute zero influence at true calendar lag."""
-    if len(daily) < 2:
+    if not daily:
         return None, None
     dates, values = zip(*daily)
     avg = float(np.mean(values))
+    if len(daily) == 1:
+        return avg, None
     x = np.zeros(end - first + 1)
     x[np.asarray(dates) - first] = np.asarray(values) - avg
     variance = float(x @ x)
@@ -115,12 +114,10 @@ def study(con, spec, bounds):
         )
         if h == spec["horizon"]:
             days = con.execute(
-                f"SELECT s,avg({y}-{b})-{COST} a {sql} GROUP BY s HAVING a IS NOT NULL ORDER BY s"
+                f"SELECT s,avg({y}-{b}) a {sql} GROUP BY s HAVING a IS NOT NULL ORDER BY s"
             ).fetchall()
             row["active_days"] = len(days)
-            row["daily_net_excess"], row["p"] = (
-                hac(days, first, end, h) if days else (None, None)
-            )
+            row["daily_excess_before_costs"], row["p"] = hac(days, first, end, h)
             for key, group in [("years", "year(d)"), ("regimes", "regime")]:
                 rows = con.execute(
                     f"SELECT {group} g,count(*),count({y}),avg({y}),avg({y}-{b}) {sql} GROUP BY 1 ORDER BY 1"
@@ -152,33 +149,33 @@ def decide(spec, validation, attempts):
         status = "標本不足"
     elif primary["paired"] / primary["signals"] < 0.95 or primary["top5_share"] > 0.25:
         status = "観測率・集中度で保留"
-    elif adjusted is not None and adjusted < 0.05 and primary["daily_net_excess"] > 0:
+    elif (
+        adjusted is not None
+        and adjusted < 0.05
+        and primary["daily_excess_before_costs"] > 0
+    ):
         status = "候補"
     else:
         status = "優位性を支持せず"
     return dict(status=status, p_adjusted=adjusted)
 
 
-def bounds(con):
+def bounds(con, requested):
     ranges = {}
-    for key, expr, args in [
-        ("train", "d<=?", [TRAIN_END]),
-        ("validation", "d>? AND d<=?", [TRAIN_END, VALID_END]),
-        ("final", "d>?", [VALID_END]),
-    ]:
+    for key, dates in requested.items():
         a, z = con.execute(
-            "SELECT min(s),max(s) FROM days WHERE " + expr, args
+            "SELECT min(s),max(s) FROM days WHERE d BETWEEN ? AND ?", dates
         ).fetchone()
-        if a is None or z - a < 22:
-            raise ValueError(f"Insufficient {key} calendar")
+        if a is None:
+            raise ValueError(f"No trading sessions in {key} period")
         ranges[key] = (a, z)
     return ranges
 
 
-def profile(con, features):
+def profile(con, features, train):
     expr = ",".join(f"approx_quantile({f},[.1,.5,.9])" for f in features)
     values = con.execute(
-        f"SELECT {expr} FROM events JOIN days USING(s) WHERE d<=?", [TRAIN_END]
+        f"SELECT {expr} FROM events WHERE s BETWEEN ? AND ?", train
     ).fetchone()
     return {
         k: [round(v, 5) if v is not None else None for v in vs] if vs else None
@@ -193,7 +190,9 @@ def winner(results):
             passed,
             key=lambda r: (
                 r["decision"]["p_adjusted"],
-                -r["validation"][str(r["spec"]["horizon"])]["daily_net_excess"],
+                -r["validation"][str(r["spec"]["horizon"])][
+                    "daily_excess_before_costs"
+                ],
                 r["spec"]["id"],
             ),
         )
@@ -217,7 +216,7 @@ def memory_view(results):
                     for k in (
                         "signals",
                         "codes",
-                        "daily_net_excess",
+                        "daily_excess_before_costs",
                         "win_rate",
                         "top5_share",
                         "years",
