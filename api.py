@@ -128,7 +128,7 @@ JSON形式 {"hypotheses":[{"title":"名称","reason":"根拠","horizon":5,
 def interpret(db, run, model, summary):
     prompt = """以下は日本株の学習後検証の要約。JSON形式 {"analysis":"日本語の文章","next":"次の研究課題"}。
 各仮説の支持・棄却、失敗しやすい環境、集中、偶然、未検証の機序を区別して簡潔に解釈する。
-費用は片道15bp想定で、ポートフォリオの損益ではない。数値の捏造を避ける。\n"""
+理論リターンと市場超過は費用控除前。執行コストは未計測で、費用控除後の成績と判定は未評価。数値の捏造を避ける。\n"""
     result = call(
         db, run, model, prompt + json.dumps(summary, ensure_ascii=False), 3200
     )

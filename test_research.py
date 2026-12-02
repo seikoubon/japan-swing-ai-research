@@ -3,6 +3,8 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import closing
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,7 +15,7 @@ import pandas as pd
 import api
 from inference import memory_view, validate
 from market import BASE, load_clean, panel
-from research import claim_final
+from research import claim_final, inputs, requested_periods, run
 
 
 class MarketTest(unittest.TestCase):
@@ -115,8 +117,11 @@ class MarketTest(unittest.TestCase):
             )  # signals on sessions 5..44, exits no later than 50
             self.assertEqual(v["active_days"], 40)
             self.assertAlmostEqual(v["excess"], 0)
-            self.assertAlmostEqual(v["daily_net_excess"], -0.003)
+            self.assertAlmostEqual(v["daily_excess_before_costs"], 0)
             self.assertEqual(v["top5_share"], 1)
+            too_short = study(con, spec, (6, 6))["5"]
+            self.assertEqual(too_short["signals"], 0)
+            self.assertIsNone(too_short["daily_excess_before_costs"])
 
     def test_truncation_invariance(self):
         with tempfile.TemporaryDirectory() as tmp, duckdb.connect() as con:
@@ -155,7 +160,7 @@ class MarketTest(unittest.TestCase):
             for k in (
                 "signals",
                 "codes",
-                "daily_net_excess",
+                "daily_excess_before_costs",
                 "win_rate",
                 "top5_share",
                 "years",
@@ -173,6 +178,75 @@ class MarketTest(unittest.TestCase):
             ]
         )
         self.assertNotIn("secret_final", json.dumps(m))
+
+    def test_replay_uses_explicit_periods_through_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dates = pd.bdate_range("2020-01-01", periods=100).date
+            self.make_input(root / "data")
+            spec = root / "hypotheses.json"
+            spec.write_text(
+                json.dumps(
+                    [
+                        dict(
+                            title="Replay",
+                            reason="Synthetic",
+                            horizon=5,
+                            conditions=[dict(feature="return5", op="gt", value=0)],
+                        )
+                    ]
+                ),
+                encoding="utf8",
+            )
+            argv = [
+                "research.py",
+                "--clean",
+                str(root / "data"),
+                "--spec",
+                str(spec),
+                "--output",
+                str(root / "reports"),
+                "--train",
+                str(dates[10]),
+                str(dates[35]),
+                "--validation",
+                str(dates[40]),
+                str(dates[65]),
+                "--final-period",
+                str(dates[70]),
+                str(dates[99]),
+            ]
+            with (
+                patch("sys.argv", argv),
+                patch("research.Path.home", return_value=root),
+                patch("research.api.generate") as generate,
+            ):
+                args = inputs()
+                out = run(args)
+                generate.assert_not_called()
+            report = json.loads((out / "result.json").read_text(encoding="utf8"))
+            self.assertEqual(
+                report["periods"]["validation"], list(map(str, dates[[40, 65]]))
+            )
+            for split in ("train", "validation"):
+                self.assertEqual(
+                    [v["signals"] for v in report["results"][0][split].values()],
+                    [20 * 3, 15 * 3, 5 * 3],
+                )
+            self.assertNotIn("final", report["results"][0])
+            self.assertEqual(
+                report["execution_cost"], {"status": "未計測", "value": None}
+            )
+            self.assertEqual(
+                report["after_costs"],
+                {"status": "未評価", "return": None, "excess": None, "decision": None},
+            )
+            args.validation = [dates[35], dates[65]]
+            with self.assertRaisesRegex(ValueError, "must not overlap"):
+                requested_periods(args)
+            args.validation = [dates[65], dates[40]]
+            with self.assertRaisesRegex(ValueError, "on or before"):
+                requested_periods(args)
 
 
 class ApiTest(unittest.TestCase):
@@ -238,24 +312,35 @@ class ApiTest(unittest.TestCase):
             patch.dict(os.environ, {"SWING_FINAL_PC": "1"}),
         ):
             db = api.database(Path(tmp) / "state.db")
-            claim_final(db, "a")
+            period = (date(2024, 1, 1), date(2024, 12, 31))
+            with patch.dict(os.environ, {"SWING_FINAL_PC": "0"}):
+                with self.assertRaisesRegex(ValueError, "SWING_FINAL_PC"):
+                    claim_final(db, "blocked", period)
+            claim_final(db, "a", period)
             with self.assertRaises(ValueError):
-                claim_final(db, "b")
+                claim_final(db, "b", period)
+            with self.assertRaises(ValueError):
+                claim_final(db, "c", (date(2024, 12, 31), date(2025, 12, 31)))
+            claim_final(db, "d", (date(2025, 1, 1), date(2025, 12, 31)))
+            with db:
+                db.execute("INSERT INTO holdout VALUES('2025-12-31','legacy')")
+            with self.assertRaises(ValueError):
+                claim_final(db, "e", (date(2026, 1, 1), date(2026, 12, 31)))
             db.close()
 
 
 class AutomaticRunTest(unittest.TestCase):
     def test_generation_scoring_review_and_history(self):
         from argparse import Namespace
-        from research import run
 
         def fixture(con, args):
             dates = pd.bdate_range("2021-01-04", "2024-04-30")
             from market import calendar
 
             calendar(con, dates)
-            con.execute("""CREATE TABLE events AS SELECT s, 'TEST' code, .01::double return5,
-                           .02::double y5, .03::double y10, .04::double y20 FROM days""")
+            con.execute("""CREATE TABLE events AS SELECT s, i::varchar code, .01::double return5,
+                           (.002 + .0001*(s%2))::double y5, .03::double y10, .04::double y20
+                           FROM days CROSS JOIN range(25) AS codes(i)""")
             con.execute(
                 """CREATE TABLE bench AS SELECT s,0.0 b5,0.0 b10,0.0 b20,'上昇' regime FROM days"""
             )
@@ -279,11 +364,15 @@ class AutomaticRunTest(unittest.TestCase):
                 output=root / "reports",
                 previous=None,
                 final=False,
+                train=(date(2021, 1, 4), date(2021, 10, 31)),
+                validation=(date(2021, 12, 1), date(2022, 11, 30)),
+                final_period=(date(2023, 1, 1), date(2024, 4, 30)),
                 model=next(iter(api.RATES)),
             )
             with (
                 patch("research.Path.home", return_value=root),
                 patch("research.prepare", side_effect=fixture),
+                patch("research.panel") as make_panel,
                 patch("research.api.generate", return_value=[idea]) as generate,
                 patch(
                     "research.api.interpret",
@@ -292,10 +381,41 @@ class AutomaticRunTest(unittest.TestCase):
             ):
                 out = run(args)
                 first = json.loads((out / "result.json").read_text(encoding="utf8"))
-                self.assertEqual(first["results"][0]["decision"]["status"], "標本不足")
+                self.assertEqual(first["results"][0]["decision"]["status"], "候補")
+                self.assertAlmostEqual(
+                    first["results"][0]["validation"]["5"]["daily_excess_before_costs"],
+                    0.00205,
+                    places=6,
+                )
                 self.assertIn("最終期間は未評価", first["final_status"])
-                self.assertTrue((out / "report.html").is_file())
+                html = (out / "report.html").read_text(encoding="utf8")
+                for label in (
+                    "費用控除前",
+                    "執行コスト 未計測",
+                    "費用控除後の成績・判定 未評価",
+                ):
+                    self.assertIn(label, html)
+                self.assertEqual(make_panel.call_count, 1)
+                self.assertFalse(make_panel.call_args.kwargs["keep_bars"])
+                argv_state = root / ".japan-swing-ai-research" / "state.sqlite3"
+                with closing(api.database(argv_state)) as db, db:
+                    self.assertEqual(
+                        db.execute("SELECT count(*) FROM holdout").fetchone()[0], 0
+                    )
+                    db.execute(
+                        "INSERT INTO lessons VALUES('legacy',?)",
+                        (json.dumps({"validation": [{"title": "旧形式"}]}),),
+                    )
                 run(args)
                 history = generate.call_args.args[-1]
                 self.assertEqual(history[0]["validation"][0]["title"], "合成検査")
+                self.assertEqual(len(history), 1)
                 self.assertNotIn('"final"', json.dumps(history))
+                args.final = True
+                for approval, opened in [("0", False), ("1", True), ("1", False)]:
+                    with patch.dict(os.environ, {"SWING_FINAL_PC": approval}):
+                        final_out = run(args)
+                    payload = json.loads(
+                        (final_out / "result.json").read_text(encoding="utf8")
+                    )
+                    self.assertEqual("final" in payload["results"][0], opened)

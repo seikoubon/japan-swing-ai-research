@@ -133,7 +133,7 @@ def load_cache(con, root):
     return sha + "/" + mapping
 
 
-def panel(con):
+def panel(con, last=None, *, keep_bars=False):
     # Each gap, unknown adjustment or rights event breaks the series. Retain all signal rows;
     # an unobserved outcome is NULL and contributes to the reported coverage denominator.
     forward = ", ".join(
@@ -144,9 +144,10 @@ def panel(con):
     trailing = ", ".join(
         f"acl / lag(acl,{h}) OVER w - 1 AS return{h}" for h in (5, 20, 60)
     )
-    con.execute(f"""CREATE TABLE events AS WITH valid AS (
+    con.execute(
+        f"""CREATE OR REPLACE TABLE events AS WITH valid AS (
         SELECT *, s-row_number() OVER(PARTITION BY code ORDER BY s) AS segment FROM bars
-        WHERE cl>0 AND vol>0 AND factor>0 AND NOT rights AND isfinite(cl) AND isfinite(factor)
+        WHERE s <= coalesce(?,s) AND cl>0 AND vol>0 AND factor>0 AND NOT rights AND isfinite(cl) AND isfinite(factor)
     ), scaled AS (SELECT *, exp(sum(ln(factor)) OVER w) mult FROM valid
         WINDOW w AS (PARTITION BY code,segment ORDER BY s ROWS UNBOUNDED PRECEDING)
     ), prices AS (SELECT *, cl/mult acl, CASE WHEN op>0 THEN op/mult END aop, vol*mult avol FROM scaled),
@@ -158,18 +159,20 @@ def panel(con):
         prev20 AS (w ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING),
         days25 AS (w ROWS BETWEEN 24 PRECEDING AND CURRENT ROW))
         SELECT *, avg((ret1>0)::int) OVER(PARTITION BY s) breadth,
-        return20-avg(return20) OVER(PARTITION BY s) relative20 FROM calc""")
-    con.execute("DROP TABLE bars")
+        return20-avg(return20) OVER(PARTITION BY s) relative20 FROM calc""",
+        [last],
+    )
+    if not keep_bars:
+        con.execute("DROP TABLE bars")
     # Equal-weight benchmark has exactly the same entry/exit clock as the stock.
     means = ", ".join(f"avg(y{h}) b{h}" for h in HORIZONS)
     con.execute(
-        f"CREATE TABLE bench AS SELECT s, {means}, CASE WHEN avg(return20) IS NULL THEN '不明' WHEN avg(return20)>=0 THEN '上昇' ELSE '下落' END regime FROM events GROUP BY s"
+        f"CREATE OR REPLACE TABLE bench AS SELECT s, {means}, CASE WHEN avg(return20) IS NULL THEN '不明' WHEN avg(return20)>=0 THEN '上昇' ELSE '下落' END regime FROM events GROUP BY s"
     )
 
 
 def prepare(con, args):
     version = load_clean(con, args.clean) if args.clean else load_cache(con, args.cache)
-    panel(con)
     return (
         BASE | BROAD,
         version,
